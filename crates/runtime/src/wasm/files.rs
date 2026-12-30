@@ -272,6 +272,40 @@ async fn dialog<T, R: Send + 'static, E: Copy + Send + 'static>(
 impl file_picker::Host for Guest {}
 
 impl<T: Send> file_picker::HostWithStore<T> for HasSelf<Guest> {
+   async fn pick_clip(
+      accessor: &Accessor<T, Self>,
+      video: bool,
+      audio: bool,
+      compress: bool,
+      zip: bool,
+      turkish: bool,
+   ) -> Result<Option<file_picker::PreparedClip>, String> {
+      if accessor.with(|mut access| access.get().blocking) {
+         return Err("Cannot open a picker during a blocking event".to_owned());
+      }
+      let platform = desktop().map_err(|_| "Desktop required")?;
+      let plugin = owner(accessor);
+      if plugin.name != "clip-uploader" {
+         return Err("Clip selection is restricted to ClipUploader".to_owned());
+      }
+      let result = off_thread(&plugin, move || {
+         platform.pick_clip([video, audio, compress, zip], turkish)
+      })
+      .await
+      .ok_or(if turkish {
+         "Seçici kapandı"
+      } else {
+         "Picker closed"
+      })??;
+      Ok(result.map(|(filename, bytes, modified)| {
+         file_picker::PreparedClip {
+            filename,
+            bytes,
+            modified,
+         }
+      }))
+   }
+
    async fn pick(accessor: &Accessor<T, Self>) -> Result<Option<commands::File>, PickError> {
       Ok(dialog(accessor, PickError::Dialog, pick).await?.map(Into::into))
    }

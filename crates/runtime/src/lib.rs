@@ -137,6 +137,7 @@ pub use platform::{
    Picker,
    Piece,
    Platform,
+   PreparedClip,
    ProgressSpec,
    Rendered,
    RoleColorPlace,

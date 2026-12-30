@@ -15,6 +15,7 @@ members  = [
   "character-counter",
   "clear-urls",
   "clip-upload",
+  "clip-uploader",
   "collapse-channels",
   "copy-user-urls",
   "ctrl-enter-send",

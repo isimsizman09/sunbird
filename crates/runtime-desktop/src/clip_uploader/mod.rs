@@ -1,0 +1,313 @@
+use std::{
+   fs::File,
+   io::{
+      self,
+      Cursor,
+      Read,
+   },
+   path::{
+      Path,
+      PathBuf,
+   },
+   sync::{
+      Mutex,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
+   },
+   time::UNIX_EPOCH,
+};
+
+use phoenix_runtime::PreparedClip;
+use zip::{
+   ZipWriter,
+   write::SimpleFileOptions,
+};
+
+mod media;
+mod transfer;
+#[cfg(test)] pub use transfer::track;
+pub use transfer::{
+   is_clip,
+   progress,
+   send,
+   upload_active,
+};
+const MIB: u64 = 1 << 20;
+const LIMIT: u64 = 100 * MIB - 24;
+static ACTIVE: Mutex<()> = Mutex::new(());
+static PREPARING_TURKISH: AtomicBool = AtomicBool::new(false);
+
+const fn localized<'a>(turkish: bool, english: &'a str, translation: &'a str) -> &'a str {
+   if turkish { translation } else { english }
+}
+
+fn preparing_text<'a>(english: &'a str, translation: &'a str) -> &'a str {
+   localized(preparing_in_turkish(), english, translation)
+}
+
+fn preparing_in_turkish() -> bool {
+   PREPARING_TURKISH.load(Ordering::Relaxed)
+}
+
+fn winget_bin() -> Option<PathBuf> {
+   let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+      .join("Microsoft/WinGet/Packages/Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe");
+   let mut bins = root.read_dir().ok()?.flatten().filter_map(|entry| {
+      let name = entry.file_name().into_string().ok()?;
+      let version = name.strip_prefix("ffmpeg-")?.strip_suffix("-full_build")?;
+      let numbers = version
+         .split('.')
+         .map(str::parse::<u32>)
+         .collect::<Result<Vec<_>, _>>()
+         .ok()?;
+      let bin = entry.path().join("bin");
+      (bin.join("ffmpeg.exe").is_file() && bin.join("ffprobe.exe").is_file())
+         .then_some((numbers, bin))
+   });
+   bins
+      .by_ref()
+      .max_by_key(|(v, _)| v.clone())
+      .map(|(_, dir)| dir)
+}
+
+fn tools() -> Result<(PathBuf, PathBuf), String> {
+   // Never search the current directory or a plugin-selected path.
+   let dir = std::env::var_os("SUNBIRD_FFMPEG_DIR")
+      .map(PathBuf::from)
+      .or_else(winget_bin)
+      .ok_or_else(|| {
+         preparing_text(
+            "Set SUNBIRD_FFMPEG_DIR to the trusted FFmpeg bin directory.",
+            "SUNBIRD_FFMPEG_DIR için güvenilir FFmpeg bin klasörünü belirtin.",
+         )
+      })?;
+   if !dir.is_absolute() {
+      return Err(
+         preparing_text(
+            "An absolute FFmpeg directory is required.",
+            "FFmpeg klasörünün tam yolu gerekli.",
+         )
+         .into(),
+      );
+   }
+   media::local_path(&dir)?;
+   let pair = (dir.join("ffmpeg.exe"), dir.join("ffprobe.exe"));
+   if !pair.0.is_file() || !pair.1.is_file() {
+      return Err(
+         preparing_text(
+            "FFmpeg and FFprobe are required.",
+            "FFmpeg ve FFprobe gerekli.",
+         )
+         .into(),
+      );
+   }
+   Ok(pair)
+}
+
+pub fn pick(options: [bool; 4], turkish: bool) -> Result<Option<PreparedClip>, String> {
+   let _guard = ACTIVE.try_lock().map_err(|_| {
+      localized(
+         turkish,
+         "A clip is already being prepared.",
+         "Zaten bir klip hazırlanıyor.",
+      )
+   })?;
+   PREPARING_TURKISH.store(turkish, Ordering::Relaxed);
+   let Some(path) = phoenix_ui_desktop::pick_path(&phoenix_ui_desktop::Pick {
+      title:      preparing_text(
+         "ClipUploader - choose a file to share with Discord",
+         "ClipUploader - Discord'da paylaşılacak dosyayı seçin",
+      ),
+      label:      preparing_text("All files", "Tüm dosyalar"),
+      extensions: &[],
+   }) else {
+      return Ok(None);
+   };
+   let (ffmpeg, probe) = tools()?;
+   let clip = prepare(&path, &ffmpeg, &probe, options)?;
+   transfer::remember_language(&clip.1, turkish);
+   Ok(Some(clip))
+}
+
+fn prepare(
+   path: &Path,
+   ffmpeg: &Path,
+   probe: &Path,
+   [video, audio, compress, zip]: [bool; 4],
+) -> Result<PreparedClip, String> {
+   media::local_path(path)?;
+   let path = path
+      .canonicalize()
+      .map_err(|_| preparing_text("Cannot open selection.", "Seçilen dosya açılamadı."))?;
+   media::local_path(&path)?;
+   let info = path.metadata().map_err(|_| {
+      preparing_text(
+         "Cannot inspect selection.",
+         "Seçilen dosyanın bilgileri okunamadı.",
+      )
+   })?;
+   if !info.is_file() || !(1..=300 * MIB).contains(&info.len()) {
+      return Err(
+         preparing_text(
+            "Choose a non-empty file up to 300 MiB.",
+            "300 MiB'a kadar boş olmayan bir dosya seçin.",
+         )
+         .into(),
+      );
+   }
+   let modified = info
+      .modified()
+      .ok()
+      .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+      .and_then(|d| u64::try_from(d.as_millis()).ok())
+      .unwrap_or_default();
+   let ext = path
+      .extension()
+      .and_then(|x| x.to_str())
+      .unwrap_or("")
+      .to_ascii_lowercase();
+   let (name, bytes) = match ext.as_str() {
+      "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "flv" | "wmv" | "mpg" | "mpeg" | "ts"
+      | "m2ts" | "mts" | "3gp" | "ogv" | "asf" | "vob" | "divx" | "rmvb" | "f4v" => {
+         if !video {
+            return Err(
+               preparing_text("Video clips are disabled.", "Video klipleri devre dışı.").into(),
+            );
+         }
+         media::prepare(&path, ffmpeg, probe, compress)?
+      },
+      "mp3" | "m4a" | "aac" | "flac" | "wav" | "ogg" | "oga" | "opus" | "wma" | "aiff" | "aif"
+      | "amr" => {
+         if !audio {
+            return Err(
+               preparing_text("Audio clips are disabled.", "Ses klipleri devre dışı.").into(),
+            );
+         }
+         media::prepare(&path, ffmpeg, probe, false)?
+      },
+      _ if zip && (20 * MIB..=100 * MIB).contains(&info.len()) => archive(&path, ffmpeg)?,
+      _ => {
+         return Err(
+            preparing_text(
+               "Choose video, audio or a 20–100 MiB file with ZIP enabled.",
+               "Bir video, ses veya ZIP etkinken 20–100 MiB boyutunda bir dosya seçin.",
+            )
+            .into(),
+         );
+      },
+   };
+   if bytes.len() as u64 > LIMIT {
+      return Err(preparing_text("Clip exceeds 100 MiB.", "Klip 100 MiB sınırını aşıyor.").into());
+   }
+   Ok((name, bytes, modified))
+}
+
+fn archive(path: &Path, ffmpeg: &Path) -> Result<(String, Vec<u8>), String> {
+   let name = path
+      .file_name()
+      .and_then(|s| s.to_str())
+      .ok_or_else(|| preparing_text("Invalid file name.", "Dosya adı geçersiz."))?;
+   let mut command = media::command(ffmpeg)?;
+   command.args([
+      "-nostdin",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=black:s=128x96:r=5:d=1",
+      "-threads",
+      "1",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-movflags",
+      "frag_keyframe+empty_moov",
+      "-f",
+      "mp4",
+      "pipe:1",
+   ]);
+   let cover = media::run(
+      &mut command,
+      std::time::Duration::from_secs(15),
+      true,
+      preparing_text("ZIP preview", "ZIP önizlemesi"),
+   )?;
+   if cover.get(4..8) != Some(b"ftyp") || cover.len() >= 16 * 1024 {
+      return Err(preparing_text("Invalid ZIP preview.", "ZIP önizlemesi geçersiz.").into());
+   }
+   // A free box makes the archive skippable to MP4 readers, so the
+   // final clip UUID remains visible after the ZIP central directory.
+   let mut prefix = cover;
+   let offset = prefix.len();
+   prefix.extend_from_slice(b"\0\0\0\0free");
+   let mut bytes = Cursor::new(prefix);
+   bytes.set_position(bytes.get_ref().len() as u64);
+   let mut file = File::open(path)
+      .map_err(|_| preparing_text("Cannot read selection.", "Seçilen dosya okunamadı."))?
+      .take(100 * MIB + 1);
+   // Store offsets relative to the complete self-extracting archive, including
+   // the MP4 prefix.
+   let mut writer = ZipWriter::new(bytes);
+   writer
+      .start_file(
+         name,
+         SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(3)),
+      )
+      .map_err(|_| preparing_text("Cannot start ZIP.", "ZIP arşivi başlatılamadı."))?;
+   let size = io::copy(&mut file, &mut writer)
+      .map_err(|_| preparing_text("Cannot write ZIP.", "ZIP arşivi yazılamadı."))?;
+   if !(20 * MIB..=100 * MIB).contains(&size) {
+      return Err(preparing_text("The selected file changed.", "Seçilen dosya değişti.").into());
+   }
+   let mut bytes = writer
+      .finish()
+      .map_err(|_| preparing_text("Cannot finish ZIP.", "ZIP arşivi tamamlanamadı."))?
+      .into_inner();
+   let box_size = u32::try_from(bytes.len() - offset)
+      .map_err(|_| preparing_text("Archive too large.", "Arşiv çok büyük."))?;
+   bytes[offset..offset + 4].copy_from_slice(&box_size.to_be_bytes());
+   Ok((format!("{name}.zip.mp4"), bytes))
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   #[test]
+   #[ignore = "requires SUNBIRD_TEST_FFMPEG"]
+   fn archive_round_trip() {
+      let path = std::env::temp_dir().join(format!("clip-{}.dat", std::process::id()));
+      let file = File::create_new(&path).unwrap();
+      file.set_len(20 * MIB).unwrap();
+      drop(file);
+      let ffmpeg = PathBuf::from(std::env::var_os("SUNBIRD_TEST_FFMPEG").unwrap());
+      let blocked = prepare(&path, &ffmpeg, &ffmpeg, [true, true, true, false]);
+      let result = prepare(&path, &ffmpeg, &ffmpeg, [true, true, true, true]);
+      std::fs::remove_file(&path).unwrap();
+      assert!(blocked.is_err());
+      let (name, mut bytes, _) = result.unwrap();
+      assert!(name.ends_with(".zip.mp4"));
+      assert_eq!(&bytes[4..8], b"ftyp");
+      bytes.extend_from_slice(
+         b"\0\0\0\x18uuid\xA1\xC8\x52\x99\x33\x46\x4D\xB8\x88\xF0\x83\xF5\x7A\x75\xA5\xEF",
+      );
+      let mut at = 0;
+      while at < bytes.len() - 24 {
+         let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+         assert!(len >= 8);
+         at += len;
+      }
+      assert_eq!(at, bytes.len() - 24);
+      assert_eq!(&bytes[at + 4..at + 8], b"uuid");
+      let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+      let mut entry = zip.by_index(0).unwrap();
+      assert_eq!(
+         entry.name().unwrap(),
+         path.file_name().unwrap().to_str().unwrap()
+      );
+      assert_eq!(io::copy(&mut entry, &mut io::sink()).unwrap(), 20 * MIB);
+   }
+}
