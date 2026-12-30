@@ -40,7 +40,11 @@ use std::{
    },
 };
 
-use super::preparing_text;
+use super::{
+   ActiveReader,
+   check_active,
+   preparing_text,
+};
 
 const MIB: u64 = 1024 * 1024;
 const MAX_VIDEO: u64 = 300 * MIB;
@@ -72,6 +76,7 @@ pub fn prepare(
    ffmpeg: &Path,
    ffprobe: &Path,
    compress: bool,
+   active: &dyn Fn() -> bool,
 ) -> Result<(String, Vec<u8>), String> {
    let limit = if compress { MAX_VIDEO } else { MAX_AUDIO };
    let mut input = open_input(path, limit)?;
@@ -87,7 +92,7 @@ pub fn prepare(
       .map_err(|_| preparing_text("Could not read the file size.", "Dosya boyutu okunamadı."))?
       .len();
    let output = workspace.0.join("output.mp4");
-   let media = probe(ffprobe, &mut input)?;
+   let media = probe(ffprobe, &mut input, active)?;
    if media.video.is_none() && len > MAX_AUDIO {
       return Err(
          preparing_text(
@@ -105,14 +110,14 @@ pub fn prepare(
       } else {
          Mode::Quality
       };
-      let result = encode(ffmpeg, &mut input, &output, &media, mode);
+      let result = encode(ffmpeg, &mut input, &output, &media, mode, active);
       let result = if matches!(mode, Mode::Copy) && result.is_err() {
-         encode(ffmpeg, &mut input, &output, &media, Mode::Quality)
+         encode(ffmpeg, &mut input, &output, &media, Mode::Quality, active)
       } else {
          result
       }?;
       if result <= MAX_PAYLOAD {
-         return read_output(path, &output);
+         return read_output(path, &output, active);
       }
       if !compress || media.video.is_none() {
          return Err(
@@ -127,8 +132,16 @@ pub fn prepare(
 
    let mut kbps = video_budget(media.duration, media.audio.is_some())?;
    for _ in 0..3 {
-      if encode(ffmpeg, &mut input, &output, &media, Mode::Budget(kbps))? <= MAX_PAYLOAD {
-         return read_output(path, &output);
+      if encode(
+         ffmpeg,
+         &mut input,
+         &output,
+         &media,
+         Mode::Budget(kbps),
+         active,
+      )? <= MAX_PAYLOAD
+      {
+         return read_output(path, &output, active);
       }
       let next = (kbps * 85 / 100).max(MIN_VIDEO_KBPS);
       if next == kbps {
@@ -145,10 +158,10 @@ pub fn prepare(
    )
 }
 
-struct Workspace(PathBuf);
+pub(super) struct Workspace(pub(super) PathBuf);
 
 impl Workspace {
-   fn create() -> Result<Self, String> {
+   pub(super) fn create() -> Result<Self, String> {
       let base = std::env::temp_dir();
       local_path(&base)?;
       let nonce = SystemTime::now()
@@ -391,7 +404,7 @@ fn media_input(command: &mut Command, input: &mut File) -> Result<(), String> {
    Ok(())
 }
 
-fn probe(program: &Path, input: &mut File) -> Result<Media, String> {
+fn probe(program: &Path, input: &mut File, active: &dyn Fn() -> bool) -> Result<Media, String> {
    let mut command = command(program)?;
    command.args([
       "-show_entries",
@@ -400,7 +413,7 @@ fn probe(program: &Path, input: &mut File) -> Result<Media, String> {
       "compact=p=1:nk=0",
    ]);
    media_input(&mut command, input)?;
-   let output = run(&mut command, PROBE_TIMEOUT, true, "FFprobe")?;
+   let output = run(&mut command, PROBE_TIMEOUT, true, "FFprobe", active)?;
    parse_probe(&String::from_utf8_lossy(&output))
 }
 
@@ -447,6 +460,7 @@ fn encode(
    output: &Path,
    media: &Media,
    mode: Mode,
+   active: &dyn Fn() -> bool,
 ) -> Result<u64, String> {
    let mut command = command(program)?;
    command.args([
@@ -555,6 +569,7 @@ fn encode(
       false,
       "FFmpeg",
       media.duration,
+      active,
    )?;
    fs::metadata(output)
       .map(|info| info.len())
@@ -575,8 +590,9 @@ pub(super) fn run(
    timeout: Duration,
    capture_stdout: bool,
    label: &str,
+   active: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
-   run_with_progress(command, timeout, capture_stdout, label, None)
+   run_with_progress(command, timeout, capture_stdout, label, None, active)
 }
 
 fn run_with_progress(
@@ -585,7 +601,9 @@ fn run_with_progress(
    capture_stdout: bool,
    label: &str,
    duration: Option<f64>,
+   active: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
+   check_active(active)?;
    let mut child = command
       .stdout(if capture_stdout || duration.is_some() {
          Stdio::piped()
@@ -633,6 +651,9 @@ fn run_with_progress(
       .map(|pipe| thread::spawn(move || collect(pipe)));
    let start = Instant::now();
    let status = loop {
+      if let Err(error) = check_active(active) {
+         break Err(error);
+      }
       match child.try_wait() {
          Ok(Some(status)) => break Ok(status),
          Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(25)),
@@ -682,7 +703,11 @@ fn run_with_progress(
    }
 }
 
-fn read_output(source: &Path, output: &Path) -> Result<(String, Vec<u8>), String> {
+fn read_output(
+   source: &Path,
+   output: &Path,
+   active: &dyn Fn() -> bool,
+) -> Result<(String, Vec<u8>), String> {
    let file = File::open(output)
       .map_err(|error| error_detail("Could not open the MP4", "MP4 açılamadı", error))?;
    let size = file
@@ -705,7 +730,7 @@ fn read_output(source: &Path, output: &Path) -> Result<(String, Vec<u8>), String
       )
    })?;
    let mut bytes = Vec::with_capacity(capacity);
-   file
+   ActiveReader(file, active)
       .take(MAX_PAYLOAD + 1)
       .read_to_end(&mut bytes)
       .map_err(|error| error_detail("Could not read the MP4", "MP4 okunamadı", error))?;
@@ -786,7 +811,7 @@ mod tests {
       assert!(open_input(&path, MAX_VIDEO).is_err()); // Still open for writing.
       drop(file);
       assert!(open_input(&path, MAX_VIDEO).is_ok());
-      assert!(read_output(&path, &path).is_err());
+      assert!(read_output(&path, &path, &|| true).is_err());
       OpenOptions::new()
          .write(true)
          .open(&path)
@@ -816,19 +841,26 @@ mod tests {
             .args(["-f", "lavfi", "-i", source])
             .args(args)
             .arg(path);
-         run(&mut generator, PROBE_TIMEOUT, false, "FFmpeg fixture").unwrap();
+         run(
+            &mut generator,
+            PROBE_TIMEOUT,
+            false,
+            "FFmpeg fixture",
+            &|| true,
+         )
+         .unwrap();
       }
       for (path, name, has_audio) in [
          (&video, "Türkçe video.mp4", false),
          (&audio, "Ses.mp4", true),
          (&mp4, "Hazır.mp4", false),
       ] {
-         let (filename, bytes) = prepare(path, &ffmpeg, &ffprobe, false).unwrap();
+         let (filename, bytes) = prepare(path, &ffmpeg, &ffprobe, false, &|| true).unwrap();
          assert_eq!(filename, name);
          assert!(bytes.len() as u64 <= MAX_PAYLOAD);
          let exported = workspace.0.join("exported.mp4");
          fs::write(&exported, bytes).unwrap();
-         let rendered = probe(&ffprobe, &mut File::open(exported).unwrap()).unwrap();
+         let rendered = probe(&ffprobe, &mut File::open(exported).unwrap(), &|| true).unwrap();
          assert!(rendered.h264_420);
          assert_eq!(rendered.audio.is_some(), has_audio);
          if has_audio {
@@ -850,9 +882,58 @@ mod tests {
          .unwrap()
          .set_len(MAX_AUDIO + 1)
          .unwrap();
-      assert!(prepare(&mp4, &ffmpeg, &ffprobe, false).is_err());
-      let (_, compressed) = prepare(&mp4, &ffmpeg, &ffprobe, true).unwrap();
+      assert!(prepare(&mp4, &ffmpeg, &ffprobe, false, &|| true).is_err());
+      let (_, compressed) = prepare(&mp4, &ffmpeg, &ffprobe, true, &|| true).unwrap();
       assert!(compressed.len() as u64 <= u64::from(TARGET));
+   }
+
+   #[test]
+   #[ignore = "requires an absolute SUNBIRD_TEST_FFMPEG path"]
+   fn stops_running_ffmpeg_on_cancellation() {
+      use std::sync::atomic::AtomicBool;
+
+      let _job = MEDIA_JOB.lock().unwrap();
+      let ffmpeg = PathBuf::from(std::env::var_os("SUNBIRD_TEST_FFMPEG").unwrap());
+      let workspace = Workspace::create().unwrap();
+      let output = workspace.0.join("running.ts");
+      let mut command = command(&ffmpeg).unwrap();
+      command
+         .args([
+            "-nostdin",
+            "-re",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x64:r=5",
+            "-c:v",
+            "mpeg2video",
+            "-f",
+            "mpegts",
+         ])
+         .arg(&output);
+      let active = AtomicBool::new(true);
+      let result = thread::scope(|scope| {
+         let cancel = scope.spawn(|| {
+            let started = Instant::now();
+            while !output.is_file() && started.elapsed() < Duration::from_secs(5) {
+               thread::sleep(Duration::from_millis(25));
+            }
+            assert!(output.is_file(), "FFmpeg did not open its output");
+            active.store(false, Ordering::Release);
+         });
+         let result = run(
+            &mut command,
+            Duration::from_secs(10),
+            false,
+            "FFmpeg",
+            &|| active.load(Ordering::Acquire),
+         );
+         cancel.join().unwrap();
+         result
+      });
+      assert_eq!(result, check_active(&|| false).map(|()| Vec::new()));
+      // Windows refuses to remove the output while FFmpeg still owns it.
+      fs::remove_file(output).unwrap();
    }
 
    #[test]
@@ -863,8 +944,8 @@ mod tests {
       let workspace = Workspace::create().unwrap();
       let playlist = workspace.0.join("playlist.mp4");
       fs::write(&playlist, b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttp://127.0.0.1:1/segment.ts\n#EXT-X-ENDLIST\n").unwrap();
-      assert!(prepare(&playlist, &ffmpeg, &ffprobe, true).is_err());
+      assert!(prepare(&playlist, &ffmpeg, &ffprobe, true, &|| true).is_err());
       fs::write(&playlist, b"ffconcat version 1.0\nfile other.wav\n").unwrap();
-      assert!(prepare(&playlist, &ffmpeg, &ffprobe, true).is_err());
+      assert!(prepare(&playlist, &ffmpeg, &ffprobe, true, &|| true).is_err());
    }
 }

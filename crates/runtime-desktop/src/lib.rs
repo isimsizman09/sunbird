@@ -1811,8 +1811,9 @@ impl Platform for Desktop {
       &self,
       options: [bool; 4],
       turkish: bool,
+      active: &dyn Fn() -> bool,
    ) -> Result<Option<phoenix_runtime::PreparedClip>, String> {
-      clip_uploader::pick(options, turkish)
+      clip_uploader::pick(options, turkish, active)
    }
 
    fn save_path(&self, suggested: &str) -> Result<Option<PathBuf>, UiRefusal> {

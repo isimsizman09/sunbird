@@ -137,7 +137,6 @@ pub use platform::{
    Picker,
    Piece,
    Platform,
-   PreparedClip,
    ProgressSpec,
    Rendered,
    RoleColorPlace,
@@ -171,6 +170,14 @@ pub use platform::{
 
 pub use plugin_platform::PluginPlatform;
 pub use wasm::session::Busy;
+
+/// Local clip bytes and metadata returned by the platform file picker.
+pub struct PreparedClip {
+   pub filename: String,
+   pub bytes:    Vec<u8>,
+   /// File modification time in Unix milliseconds.
+   pub modified: u64,
+}
 
 #[derive(Debug, flub::Error)]
 pub enum Error {

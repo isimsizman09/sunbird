@@ -203,7 +203,7 @@ impl State {
 /// A scripted answer to a request to Discord.
 struct ScriptedReply {
    request: Api,
-   status:  u16,
+   status:  Option<u16>,
    /// The body; `None` takes the one a 200 would hold.
    body:    Option<Vec<u8>>,
 }
@@ -402,10 +402,10 @@ impl Recorder {
    }
 
    pub fn reply(&self, request: Api, status: u16) {
-      self.reply_with(request, status, None);
+      self.reply_with(request, Some(status), None);
    }
 
-   pub fn reply_with(&self, request: Api, status: u16, body: Option<Vec<u8>>) {
+   pub fn reply_with(&self, request: Api, status: Option<u16>, body: Option<Vec<u8>>) {
       self.with(|state| {
          state.replies.push(ScriptedReply {
             request,
@@ -696,7 +696,11 @@ impl Platform for Recorder {
       &self,
       options: [bool; 4],
       turkish: bool,
+      active: &dyn Fn() -> bool,
    ) -> Result<Option<phoenix_runtime::PreparedClip>, String> {
+      if !active() {
+         return Ok(None);
+      }
       if !options[0] {
          return Err(
             if turkish {
@@ -718,7 +722,11 @@ impl Platform for Recorder {
          bytes.extend_from_slice(b"free");
          bytes.resize(end, 0);
       }
-      Ok(Some(("clip.mp4".to_owned(), bytes, 1_420_070_400_000)))
+      Ok(active().then(|| phoenix_runtime::PreparedClip {
+         filename: "clip.mp4".to_owned(),
+         bytes,
+         modified: 1_420_070_400_000,
+      }))
    }
 
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
@@ -869,6 +877,12 @@ impl Platform for Recorder {
          return Err(DiscordError::NoSession);
       };
 
+      let Some(status) = status else {
+         self.with(|state| state.requests.push(request));
+         return Err(DiscordError::Timeout {
+            path: path.to_owned(),
+         });
+      };
       let answer = request.answer();
       self.with(|state| state.requests.push(request));
       Ok(Response {

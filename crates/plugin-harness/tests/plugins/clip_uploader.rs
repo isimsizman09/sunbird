@@ -20,9 +20,9 @@ scenario!(requires_confirmation_in_the_original_channel, |app| {
    let other = app.dm();
    let button = app.button(MountSlot::ComposerActions);
    button.press_in(channel);
-   assert!(app.raw_requests().is_empty());
+   assert_eq!(app.raw_requests().len(), 0);
    button.press_in(other);
-   assert!(app.raw_requests().is_empty());
+   assert_eq!(app.raw_requests().len(), 0);
    assert_eq!(app.draft_reads(), 0);
    assert!(
       banners(app)
@@ -54,7 +54,7 @@ scenario!(reserves_only_after_confirmation, |app| {
    app.type_message("  \n\t");
    let button = app.button(MountSlot::ComposerActions);
    button.press_in(channel);
-   assert!(app.raw_requests().is_empty());
+   assert_eq!(app.raw_requests().len(), 0);
    assert_eq!(app.draft_reads(), 0);
    button.press_in(channel);
    assert_eq!(app.draft_reads(), 1);
@@ -88,7 +88,7 @@ scenario!(includes_the_confirmed_channels_latest_draft, |app| {
    app.type_message("draft before choosing the clip");
    let button = app.button(MountSlot::ComposerActions);
    button.press_in(channel);
-   assert!(app.raw_requests().is_empty());
+   assert_eq!(app.raw_requests().len(), 0);
    assert_eq!(app.draft_reads(), 0);
 
    let text = "  First line 🎬\nSecond line  ";
@@ -131,7 +131,7 @@ scenario!(respects_video_setting, |app| {
    let channel = app.dm().open();
    app.setting("video").switch(false);
    app.button(MountSlot::ComposerActions).press_in(channel);
-   assert!(app.raw_requests().is_empty());
+   assert_eq!(app.raw_requests().len(), 0);
    assert!(
       banners(app)
          .iter()
@@ -145,7 +145,7 @@ scenario!(cancel_does_not_upload, |app| {
    let cancel = app.button(MountSlot::ComposerActions);
    assert_eq!(cancel.label(), "Cancel prepared clip");
    cancel.press_in(channel);
-   assert!(app.raw_requests().is_empty());
+   assert_eq!(app.raw_requests().len(), 0);
    assert!(
       banners(app)
          .iter()
@@ -189,7 +189,7 @@ scenario!(follows_discord_language_without_resetting_settings, |app| {
    app.wait_until("the cancelled clip leaves the composer", |app| {
       app.button(MountSlot::ComposerActions).label() == "Choose a clip"
    });
-   assert!(app.raw_requests().is_empty());
+   assert_eq!(app.raw_requests().len(), 0);
 });
 
 scenario!(rejects_unencrypted_upload_destination, |app| {
@@ -256,4 +256,60 @@ scenario!(upload_refusal_includes_http_status, |app| {
    button.press_in(channel);
    assert!(banners(app).iter().any(|s| s.contains("HTTP 403")));
    assert_eq!(app.raw_requests().last().unwrap().method, "DELETE");
+});
+
+scenario!(unreadable_draft_preserves_confirmation, |app| {
+   let channel = app.dm().open();
+   let button = app.button(MountSlot::ComposerActions);
+   button.press_in(channel);
+   let _ = app.dm().open();
+   button.press_in(channel);
+   assert_eq!(app.raw_requests().len(), 0);
+   assert!(banners(app).iter().any(|s| s.contains("Could not read")));
+   assert_eq!(
+      app.button(MountSlot::ComposerActions).label(),
+      "Cancel prepared clip"
+   );
+   let _ = channel.open();
+   app.type_message("   ");
+   button.press_in(channel);
+   assert_eq!(app.raw_requests().len(), 1);
+});
+
+fn post_attempt(app: &App, status: Option<u16>) -> Vec<String> {
+   let channel = app.dm().open();
+   let url = "https://uploads.example/confirmed";
+   app.reply_with(
+      Api::Other {
+         method: Method::Post,
+         path:   format!("/channels/{}/attachments", channel.id()),
+      },
+      200,
+      &json!({"attachments":[{"upload_url":url,"upload_filename":"test"}]}),
+   );
+   app.web(url, 200, &"");
+   let message = Api::SendMessage {
+      channel: channel.id(),
+      content: String::new(),
+   };
+   if let Some(status) = status {
+      app.reply(message, status);
+   } else {
+      app.timeout(message);
+   }
+   let button = app.button(MountSlot::ComposerActions);
+   button.press_in(channel);
+   button.press_in(channel);
+   app.raw_requests().into_iter().map(|r| r.method).collect()
+}
+
+scenario!(lost_message_response_keeps_the_upload, |app| {
+   assert_eq!(post_attempt(app, None), ["POST", "PUT", "POST"]);
+   assert!(banners(app).iter().any(|s| s.contains("Check the channel")));
+});
+
+scenario!(rejected_message_discards_the_upload, |app| {
+   assert_eq!(post_attempt(app, Some(403)), [
+      "POST", "PUT", "POST", "DELETE"
+   ]);
 });

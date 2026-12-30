@@ -167,9 +167,6 @@ pub struct PanelSpec {
    pub buttons:  Vec<PanelButtonSpec>,
 }
 
-/// Clip name, MP4 payload and modification time in Unix milliseconds.
-pub type PreparedClip = (String, Vec<u8>, u64);
-
 /// A recording's cancellation ID and the wait for its result.
 pub type ShortcutWait = (u64, Box<dyn FnOnce() -> Option<ShortcutSpec> + Send>);
 
@@ -1872,11 +1869,13 @@ pub trait Platform: Sync {
       Err(SecretError::NotOnThisPlatform)
    }
 
+   /// Select and prepare a clip while its plugin session is active.
    fn pick_clip(
       &self,
       _options: [bool; 4],
       _turkish: bool,
-   ) -> Result<Option<PreparedClip>, String> {
+      _active: &dyn Fn() -> bool,
+   ) -> Result<Option<crate::PreparedClip>, String> {
       Err("Clip preparation is unavailable on this platform".to_owned())
    }
 

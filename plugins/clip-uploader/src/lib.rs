@@ -71,6 +71,14 @@ use sunbird_sdk::{
    Slot as UiSlot,
    USER_SETTINGS,
    UserSettings,
+   clip::{
+      MP4,
+      MarkerPlacement,
+      is_mp4,
+      segment,
+      stamp_mp4,
+      timestamp,
+   },
 };
 
 const LARGEST_MIB: usize = 100;
@@ -85,12 +93,6 @@ const CACHE_LAG_MS: u32 = 5000;
 const CLIP_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M3 4h18a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zm0 2v12h18V6H3zm6 2 7 4-7 4V8z"/></svg>"##;
 const SEND_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M22 2 2 9l8 4 4 9 8-20zM10 11l-4-2 11-4-7 6zm3 3 6-8-5 12-1-4z"/></svg>"##;
 const CANCEL_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="m5 3 7 7 7-7 2 2-7 7 7 7-2 2-7-7-7 7-2-2 7-7-7-7z"/></svg>"##;
-
-/// Discord's top-level clip UUID box.
-const MARKER: &[u8; 24] =
-   b"\x00\x00\x00\x18uuid\xA1\xC8\x52\x99\x33\x46\x4D\xB8\x88\xF0\x83\xF5\x7A\x75\xA5\xEF";
-const CLIP_UUID: &[u8; 16] = b"\xA1\xC8\x52\x99\x33\x46\x4D\xB8\x88\xF0\x83\xF5\x7A\x75\xA5\xEF";
-const MP4: &str = "video/mp4";
 
 #[derive(Clone, Copy, sunbird_sdk::Choice)]
 enum ClipDate {
@@ -214,71 +216,6 @@ struct Refusal {
    message: String,
 }
 
-/// Whether `bytes` start with the `ftyp` box of an MP4. QuickTime movies and
-/// HEIC photos start with one too, naming other brands.
-fn is_mp4(bytes: &[u8]) -> bool {
-   bytes
-      .first_chunk()
-      .and_then(|size| bytes.get(4..u32::from_be_bytes(*size) as usize))
-      .and_then(|ftyp| ftyp.strip_prefix(b"ftyp"))
-      .is_some_and(|brands| {
-         // The second word is a version.
-         brands
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .enumerate()
-            .any(|(at, brand)| {
-               at != 1
-                  && (brand.starts_with(b"iso")
-                     || brand.starts_with(b"mp4")
-                     || brand == b"avc1"
-                     || brand == b"M4V ")
-            })
-      })
-}
-
-/// `ms` since the Unix epoch as Discord's client writes a time, like
-/// `2026-01-02T03:04:05.678Z`.
-fn timestamp(ms: u64) -> String {
-   let seconds = ms / 1000;
-   // Days to a civil date, after Howard Hinnant's `civil_from_days`.
-   let days = seconds / 86_400 + 719_468;
-   let (era, day_of_era) = (days / 146_097, days % 146_097);
-   let year_of_era =
-      (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-   let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-   let shifted = (5 * day_of_year + 2) / 153;
-   let day_of_month = day_of_year - (153 * shifted + 2) / 5 + 1;
-   let month = if shifted < 10 {
-      shifted + 3
-   } else {
-      shifted - 9
-   };
-   let year = year_of_era + era * 400 + u64::from(month <= 2);
-   format!(
-      "{year:04}-{month:02}-{day_of_month:02}T{:02}:{:02}:{:02}.{:03}Z",
-      seconds / 3600 % 24,
-      seconds / 60 % 60,
-      seconds % 60,
-      ms % 1000
-   )
-}
-
-/// `text` as one segment of a path.
-fn segment(text: &str) -> String {
-   text
-      .bytes()
-      .map(|byte| {
-         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            char::from(byte).to_string()
-         } else {
-            format!("%{byte:02X}")
-         }
-      })
-      .collect()
-}
-
 /// The body of an answer that took the request, else why Discord didn't.
 fn accepted(response: Response) -> Result<String, String> {
    if (200..300).contains(&response.status) {
@@ -363,69 +300,6 @@ async fn reserve(file: &PreparedClip, channel: u64, me: u64) -> Result<Slot, Str
       })
 }
 
-/// Ensures `bytes` contains Discord's top-level clip `uuid` box. Strips any
-/// trailing metadata payload from an existing trailing clip box so it matches
-/// Discord's own uploader.
-fn stamp_mp4(bytes: &mut Vec<u8>) {
-   let mut at = 0usize;
-   while let Some(header) = bytes.get(at..at + 8) {
-      let raw_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-      let kind = &header[4..8];
-      let (box_len, header_len) = match raw_size {
-         0 => {
-            if kind == b"uuid" && bytes.get(at + 8..at + 24) == Some(CLIP_UUID.as_slice()) {
-               bytes.truncate(at);
-               break;
-            }
-            // A real top-level box extending to EOF would swallow an appended
-            // marker unless its length is fixed first.
-            if kind.iter().all(u8::is_ascii_graphic)
-               && let Ok(len) = u32::try_from(bytes.len() - at)
-            {
-               bytes[at..at + 4].copy_from_slice(&len.to_be_bytes());
-            }
-            break;
-         },
-         1 => {
-            let Some(ext) = bytes.get(at + 8..at + 16) else {
-               break;
-            };
-            let ext_len = u64::from_be_bytes([
-               ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
-            ]);
-            let Ok(len) = usize::try_from(ext_len) else {
-               break;
-            };
-            (len, 16usize)
-         },
-         size => (size as usize, 8usize),
-      };
-      let Some(end) = at.checked_add(box_len) else {
-         break;
-      };
-      if box_len < header_len || end > bytes.len() {
-         break;
-      }
-      if kind == b"uuid"
-         && bytes.get(at + header_len..at + header_len + 16) == Some(CLIP_UUID.as_slice())
-      {
-         if end == bytes.len() && box_len == MARKER.len() && header_len == 8 {
-            return;
-         }
-         if end == bytes.len() {
-            bytes.truncate(at);
-            break;
-         }
-      }
-      at = end;
-   }
-   if !bytes.ends_with(MARKER) {
-      // Growing the usual way doubles it, and a plugin's memory never shrinks.
-      bytes.reserve_exact(MARKER.len());
-      bytes.extend_from_slice(MARKER);
-   }
-}
-
 /// Sends a confirmed clip, telling the user when the upload starts
 /// and what went wrong.
 async fn send_clip(picked: Picked) {
@@ -448,16 +322,26 @@ async fn send_clip(picked: Picked) {
       },
       Err(why) => (Err(why), None),
    };
-   let Err(why) = sent else {
-      toast(if content.is_empty() {
-         tr("Clip sent.", "Klip gönderildi.")
-      } else {
-         tr(
-            "Clip and text sent. The text is still in the message box.",
-            "Klip ve metin gönderildi. Metin mesaj kutusunda kaldı.",
-         )
-      });
-      return;
+   let why = match sent {
+      Ok(Delivery::Unknown) => {
+         toast(tr(
+            "Discord didn't answer. Check the channel before trying again.",
+            "Discord yanıt vermedi. Tekrar denemeden önce kanalı kontrol edin.",
+         ));
+         return;
+      },
+      Err(why) => why,
+      Ok(Delivery::Sent) => {
+         toast(if content.is_empty() {
+            tr("Clip sent.", "Klip gönderildi.")
+         } else {
+            tr(
+               "Clip and text sent. The text is still in the message box.",
+               "Klip ve metin gönderildi. Metin mesaj kutusunda kaldı.",
+            )
+         });
+         return;
+      },
    };
    // Told before the cleanup, which a dead network can hold for 30 seconds.
    toast(&why);
@@ -539,6 +423,12 @@ fn upload_error(err: &FetchError) -> String {
    )
 }
 
+enum Delivery {
+   Sent,
+   // The message may already reference the upload. Never delete or retry it.
+   Unknown,
+}
+
 /// Uploads `file` to `slot`, then posts the message that uses it.
 async fn deliver(
    file: PreparedClip,
@@ -547,7 +437,7 @@ async fn deliver(
    channel: u64,
    me: u64,
    content: &str,
-) -> Result<(), String> {
+) -> Result<Delivery, String> {
    // Only the HTTPS destination returned by the reservation may receive bytes.
    // A redirect, including a 307 or 308, must never replay this PUT.
    let authority = slot
@@ -604,32 +494,25 @@ async fn deliver(
    };
    let body = message.to_json();
    // The user may have another account in front by now.
-   send_as(me, Write {
+   match send_as(me, Write {
       method: WriteMethod::Post,
       path:   format!("/channels/{channel}/messages"),
       body:   Some(body),
    })
    .await
-   .map_err(|err| {
-      match err {
-         RequestError::NoSessionYet => {
+   {
+      Ok(response) => accepted(response).map(|_| Delivery::Sent),
+      Err(RequestError::NoSessionYet) => {
+         Err(
             tr(
                "You signed out during the upload, so nothing was sent.",
                "Yükleme sırasında oturum kapandığı için klip gönderilemedi.",
             )
-         },
-         _ => {
-            tr(
-               "Discord didn't answer, so check whether the clip is there before trying again.",
-               "Discord yanıt vermedi. Tekrar denemeden önce klibin kanalda olup olmadığını \
-                kontrol edin.",
-            )
-         },
-      }
-      .to_owned()
-   })
-   .and_then(accepted)
-   .map(drop)
+            .to_owned(),
+         )
+      },
+      Err(_) => Ok(Delivery::Unknown),
+   }
 }
 
 struct Pending {
@@ -819,7 +702,7 @@ fn verify(mut file: PreparedClip) -> Result<PreparedClip, String> {
          .to_owned(),
       );
    }
-   stamp_mp4(&mut file.bytes);
+   stamp_mp4(&mut file.bytes, MarkerPlacement::End);
    if file.bytes.len() > LARGEST_MIB << 20 {
       return Err(if TURKISH.get() {
          format!("Hazırlanan klip {LARGEST_MIB} MiB sınırını aşıyor.")
@@ -951,12 +834,19 @@ async fn press(destination: Destination) {
          ));
       },
       Press::Send => {
+         let Some(mut content) = composer_text_in(destination.channel) else {
+            toast(tr(
+               "Could not read the message box. Return to the original channel and confirm again.",
+               "Mesaj kutusu okunamadı. İlk kanala dönüp yeniden onaylayın.",
+            ));
+            return;
+         };
+         if content.trim().is_empty() {
+            content.clear();
+         }
          let State::Ready(pending) = STATE.replace(State::Uploading) else {
             return;
          };
-         let content = composer_text_in(destination.channel)
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or_default();
          CANCEL_BUTTON.set(None);
          refresh_button();
          let created_at = match pending.date {
@@ -986,7 +876,8 @@ struct ClipUploader;
    grants: [discord_write, http, file_picker, gateway, messages],
    description: "Choose and confirm a file of up to 100 MiB as a Discord clip from the chat bar.",
    warning: "Requires local FFmpeg and FFprobe. ZIP clips contain the complete original file.",
-   version: "0.1.2",
+   min_sunbird: "2026.12.30.2040",
+   version: "0.1.3",
    author: "isimsizman09",
 )]
 impl Plugin for ClipUploader {
@@ -1033,12 +924,9 @@ impl Plugin for ClipUploader {
          }
          return;
       }
-      let user = current_user();
-      refresh_locale().await;
-      if current_user() != user {
-         return;
-      }
-      let (Some(channel), Some(me)) = (place.channel, user) else {
+      // Decide synchronously. A language lookup must never turn a pick into a
+      // send.
+      let (Some(channel), Some(me)) = (place.channel, current_user()) else {
          toast(tr(
             "Open a channel while signed in to send a clip.",
             "Klip göndermek için oturum açıp bir kanal açın.",

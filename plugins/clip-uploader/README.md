@@ -28,7 +28,8 @@ ClipUploader does not download tools.
 Final clips, including their marker, must fit in 100 MiB. Discord can still
 reject a clip. The progress panel measures bytes written locally, not delivery.
 Wait for the success notice. If Discord does not answer the final request,
-check the channel before trying again.
+check the channel before trying again. The plugin keeps the upload in that
+case because the message may already have been accepted.
 
 ## Permissions and language
 

@@ -280,16 +280,24 @@ impl<T: Send> file_picker::HostWithStore<T> for HasSelf<Guest> {
       zip: bool,
       turkish: bool,
    ) -> Result<Option<file_picker::PreparedClip>, String> {
-      if accessor.with(|mut access| access.get().blocking) {
-         return Err("Cannot open a picker during a blocking event".to_owned());
-      }
+      let session = accessor
+         .with(|mut access| {
+            let guest = access.get();
+            (!guest.blocking).then(|| guest.session.clone())
+         })
+         .ok_or("Cannot open a picker during a blocking event")?;
       let platform = desktop().map_err(|_| "Desktop required")?;
       let plugin = owner(accessor);
       if plugin.name != "clip-uploader" {
          return Err("Clip selection is restricted to ClipUploader".to_owned());
       }
       let result = off_thread(&plugin, move || {
-         platform.pick_clip([video, audio, compress, zip], turkish)
+         let active = || {
+            session
+               .upgrade()
+               .is_some_and(|session| !session.is_closing())
+         };
+         platform.pick_clip([video, audio, compress, zip], turkish, &active)
       })
       .await
       .ok_or(if turkish {
@@ -297,11 +305,11 @@ impl<T: Send> file_picker::HostWithStore<T> for HasSelf<Guest> {
       } else {
          "Picker closed"
       })??;
-      Ok(result.map(|(filename, bytes, modified)| {
+      Ok(result.map(|clip| {
          file_picker::PreparedClip {
-            filename,
-            bytes,
-            modified,
+            filename: clip.filename,
+            bytes:    clip.bytes,
+            modified: clip.modified,
          }
       }))
    }

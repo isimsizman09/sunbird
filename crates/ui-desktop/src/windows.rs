@@ -18,7 +18,10 @@ use std::{
 };
 
 use windows_sys::Win32::{
-   Foundation::ERROR_NOT_FOUND,
+   Foundation::{
+      ERROR_NOT_FOUND,
+      GetLastError,
+   },
    Security::Credentials::{
       CRED_PERSIST_LOCAL_MACHINE,
       CRED_TYPE_GENERIC,
@@ -207,6 +210,18 @@ unsafe extern "system" {
    fn TranslateMessage(msg: *const Msg) -> i32;
    fn DispatchMessageW(msg: *const Msg) -> isize;
    fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+   fn GetParent(hwnd: *mut c_void) -> *mut c_void;
+   #[cfg_attr(target_pointer_width = "32", link_name = "SetWindowLongW")]
+   fn SetWindowLongPtrW(hwnd: *mut c_void, index: i32, value: isize) -> isize;
+   #[cfg_attr(target_pointer_width = "32", link_name = "GetWindowLongW")]
+   fn GetWindowLongPtrW(hwnd: *mut c_void, index: i32) -> isize;
+   fn SetTimer(
+      hwnd: *mut c_void,
+      id: usize,
+      millis: u32,
+      callback: Option<unsafe extern "system" fn(*mut c_void, u32, usize, u32)>,
+   ) -> usize;
+   fn KillTimer(hwnd: *mut c_void, id: usize) -> i32;
    fn LoadIconW(instance: *mut c_void, name: *const u16) -> *mut c_void;
    fn CreateIconIndirect(info: *mut IconInfo) -> *mut c_void;
    fn CopyIcon(icon: *mut c_void) -> *mut c_void;
@@ -310,7 +325,7 @@ struct OpenFileNameW {
    n_file_extension:    u16,
    lpstr_def_ext:       *const u16,
    l_cust_data:         isize,
-   lpfn_hook:           *const c_void,
+   lpfn_hook:           Option<unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> usize>,
    lp_template_name:    *const u16,
    pv_reserved:         *mut c_void,
    dw_reserved:         u32,
@@ -893,9 +908,85 @@ fn shell_execute(target: &str) -> Result<(), Error> {
    Ok(())
 }
 
-fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+struct PickerWatch<'a> {
+   active: &'a dyn Fn() -> bool,
+   failed: bool,
+}
+
+unsafe extern "system" fn picker_hook(
+   hwnd: *mut c_void,
+   msg: u32,
+   wparam: usize,
+   lparam: isize,
+) -> usize {
+   const WM_INITDIALOG: u32 = 0x0110;
+   const WM_TIMER: u32 = 0x0113;
+   const IDCANCEL: usize = 2;
+   const WATCH_TIMER: usize = 1;
+   const DWLP_USER: i32 = if cfg!(target_pointer_width = "64") {
+      16
+   } else {
+      8
+   };
+   // SAFETY: The Explorer hook receives its OPENFILENAMEW on WM_INITDIALOG
+   // and is called on the modal dialog's own thread. The watch is borrowed
+   // by pick_path for that call and is removed when the child dialog closes.
+   unsafe {
+      match msg {
+         WM_INITDIALOG => {
+            let ofn = &*(lparam as *const OpenFileNameW);
+            let watch = ofn.l_cust_data as *mut PickerWatch<'_>;
+            SetLastError(0);
+            let old = SetWindowLongPtrW(hwnd, DWLP_USER, ofn.l_cust_data);
+            let stored = old != 0 || GetLastError() == 0;
+            if !stored || SetTimer(hwnd, WATCH_TIMER, 50, None) == 0 {
+               (*watch).failed = true;
+               PostMessageW(GetParent(hwnd), WM_COMMAND, IDCANCEL, 0);
+            }
+         },
+         WM_TIMER if wparam == WATCH_TIMER => {
+            let watch = GetWindowLongPtrW(hwnd, DWLP_USER) as *const PickerWatch<'_>;
+            if let Some(watch) = watch.as_ref()
+               && !(watch.active)()
+               && PostMessageW(GetParent(hwnd), WM_COMMAND, IDCANCEL, 0) != 0
+            {
+               KillTimer(hwnd, WATCH_TIMER);
+            }
+         },
+         WM_DESTROY => {
+            KillTimer(hwnd, WATCH_TIMER);
+            SetWindowLongPtrW(hwnd, DWLP_USER, 0);
+         },
+         _ => {},
+      }
+   }
+   0
+}
+
+pub fn pick_path_while(
+   pick: &Pick,
+   active: &dyn Fn() -> bool,
+) -> Result<Option<PathBuf>, Error> {
+   pick_path(pick, None, Some(active))
+}
+
+fn pick_path(
+   pick: &Pick,
+   save: Option<&str>,
+   active: Option<&dyn Fn() -> bool>,
+) -> Result<Option<PathBuf>, Error> {
    use std::os::windows::ffi::OsStringExt as _;
 
+   const OFN_ENABLEHOOK: u32 = 0x20;
+   if active.is_some_and(|active| !active()) {
+      return Ok(None);
+   }
+   let mut watch = active.map(|active| {
+      PickerWatch {
+         active,
+         failed: false,
+      }
+   });
    let mut file_buf = wide(save.unwrap_or_default());
    file_buf.resize(32_768.max(file_buf.len()), 0);
    let patterns = pick.patterns();
@@ -932,12 +1023,17 @@ fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> 
       n_file_extension:    0,
       lpstr_def_ext:       def_ext.as_ptr(),
       l_cust_data:         0,
-      lpfn_hook:           ptr::null(),
+      lpfn_hook:           None,
       lp_template_name:    ptr::null(),
       pv_reserved:         ptr::null_mut(),
       dw_reserved:         0,
       flags_ex:            0,
    };
+   if let Some(watch) = &mut watch {
+      ofn.flags |= OFN_ENABLEHOOK;
+      ofn.l_cust_data = ptr::from_mut(watch) as isize;
+      ofn.lpfn_hook = Some(picker_hook);
+   }
    // SAFETY: all buffers in `ofn` live through the modal call. Both APIs
    // use the same OPENFILENAMEW layout and buffer size in UTF-16 units.
    let picked = unsafe {
@@ -948,6 +1044,11 @@ fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> 
          GetOpenFileNameW(&raw mut ofn)
       }
    };
+   if watch.is_some_and(|watch| watch.failed) {
+      return Err(Error::Platform {
+         message: "could not watch the file dialog for cancellation".to_owned(),
+      });
+   }
    if picked == 0 {
       // SAFETY: reads the error of this thread's last common dialog.
       let code = unsafe { CommDlgExtendedError() };
@@ -958,6 +1059,9 @@ fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> 
             message: format!("file dialog failed ({code})"),
          })
       };
+   }
+   if active.is_some_and(|active| !active()) {
+      return Ok(None);
    }
    let nul = file_buf
       .iter()
@@ -1520,7 +1624,7 @@ impl DesktopHost for Host {
    }
 
    fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
-      pick_path(pick, save)
+      pick_path(pick, save, None)
    }
 
    fn secret(owner: &str, name: &str) -> Result<Option<String>, Error> {
