@@ -325,8 +325,8 @@ async fn send_clip(picked: Picked) {
    let why = match sent {
       Ok(Delivery::Unknown) => {
          toast(tr(
-            "Discord didn't answer. Check the channel before trying again.",
-            "Discord yanıt vermedi. Tekrar denemeden önce kanalı kontrol edin.",
+            "Discord couldn't confirm the send. Check the channel before trying again.",
+            "Discord gönderimi doğrulayamadı. Tekrar denemeden önce kanalı kontrol edin.",
          ));
          return;
       },
@@ -501,6 +501,8 @@ async fn deliver(
    })
    .await
    {
+      // A gateway failure can arrive after the message was stored.
+      Ok(response) if (500..600).contains(&response.status) => Ok(Delivery::Unknown),
       Ok(response) => accepted(response).map(|_| Delivery::Sent),
       Err(RequestError::NoSessionYet) => {
          Err(

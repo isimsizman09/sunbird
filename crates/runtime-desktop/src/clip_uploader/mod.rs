@@ -1,10 +1,11 @@
 use std::{
-   fs::File,
+   fs::OpenOptions,
    io::{
       self,
       Cursor,
       Read,
    },
+   os::windows::fs::OpenOptionsExt,
    path::{
       Path,
       PathBuf,
@@ -258,6 +259,22 @@ fn archive(
       .file_name()
       .and_then(|s| s.to_str())
       .ok_or_else(|| preparing_text("Invalid file name.", "Dosya adı geçersiz."))?;
+   // Hold the selection through preview generation and ZIP writing. Windows
+   // permits other readers, but rejects concurrent writes and deletion.
+   let file = OpenOptions::new()
+      .read(true)
+      .share_mode(1)
+      .open(path)
+      .map_err(|_| preparing_text("Cannot read selection.", "Seçilen dosya okunamadı."))?;
+   let info = file.metadata().map_err(|_| {
+      preparing_text(
+         "Cannot inspect selection.",
+         "Seçilen dosyanın bilgileri okunamadı.",
+      )
+   })?;
+   if !info.is_file() || !(20 * MIB..=100 * MIB).contains(&info.len()) {
+      return Err(preparing_text("The selected file changed.", "Seçilen dosya değişti.").into());
+   }
    let mut command = media::command(ffmpeg)?;
    command.args([
       "-nostdin",
@@ -294,9 +311,6 @@ fn archive(
    prefix.extend_from_slice(b"\0\0\0\0free");
    let mut bytes = Cursor::new(prefix);
    bytes.set_position(bytes.get_ref().len() as u64);
-   let file = File::open(path)
-      .map_err(|_| preparing_text("Cannot read selection.", "Seçilen dosya okunamadı."))?
-      .take(100 * MIB + 1);
    // Store offsets relative to the complete self-extracting archive, including
    // the MP4 prefix.
    let mut writer = ZipWriter::new(bytes);
@@ -308,9 +322,12 @@ fn archive(
             .compression_level(Some(3)),
       )
       .map_err(|_| preparing_text("Cannot start ZIP.", "ZIP arşivi başlatılamadı."))?;
-   let size = io::copy(&mut ActiveReader(file, active), &mut writer)
-      .map_err(|_| preparing_text("Cannot write ZIP.", "ZIP arşivi yazılamadı."))?;
-   if !(20 * MIB..=100 * MIB).contains(&size) {
+   let size = io::copy(
+      &mut ActiveReader((&file).take(info.len() + 1), active),
+      &mut writer,
+   )
+   .map_err(|_| preparing_text("Cannot write ZIP.", "ZIP arşivi yazılamadı."))?;
+   if size != info.len() {
       return Err(preparing_text("The selected file changed.", "Seçilen dosya değişti.").into());
    }
    let mut bytes = writer
@@ -325,7 +342,33 @@ fn archive(
 
 #[cfg(test)]
 mod tests {
+   use std::{
+      cell::Cell,
+      fs::File,
+   };
+
    use super::*;
+
+   #[test]
+   #[ignore = "requires SUNBIRD_TEST_FFMPEG"]
+   fn archive_locks_source_before_starting_preview() {
+      let ffmpeg = PathBuf::from(std::env::var_os("SUNBIRD_TEST_FFMPEG").unwrap());
+      let workspace = media::Workspace::create().unwrap();
+      let path = workspace.0.join("archive.dat");
+      File::create_new(&path).unwrap().set_len(20 * MIB).unwrap();
+      let tested = Cell::new(false);
+      archive(&path, &ffmpeg, &|| {
+         if !tested.replace(true) {
+            let writer = OpenOptions::new().write(true).open(&path);
+            assert_eq!(writer.unwrap_err().raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+         }
+         true
+      })
+      .unwrap();
+      assert!(tested.get());
+      assert!(OpenOptions::new().write(true).open(&path).is_ok());
+   }
+
    #[test]
    #[ignore = "requires SUNBIRD_TEST_FFMPEG"]
    fn archive_round_trip() {

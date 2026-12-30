@@ -308,6 +308,11 @@ scenario!(lost_message_response_keeps_the_upload, |app| {
    assert!(banners(app).iter().any(|s| s.contains("Check the channel")));
 });
 
+scenario!(message_gateway_error_keeps_the_upload, |app| {
+   assert_eq!(post_attempt(app, Some(504)), ["POST", "PUT", "POST"]);
+   assert!(banners(app).iter().any(|s| s.contains("Check the channel")));
+});
+
 scenario!(rejected_message_discards_the_upload, |app| {
    assert_eq!(post_attempt(app, Some(403)), [
       "POST", "PUT", "POST", "DELETE"

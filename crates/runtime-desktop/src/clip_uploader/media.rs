@@ -479,15 +479,17 @@ fn encode(
    media_input(&mut command, input)?;
    if let Some(video) = media.video {
       command.args(["-map", &format!("0:{video}")]);
-   } else {
+   } else if let Some(audio) = media.audio {
+      // Drive the black video from the selected audio stream so both tracks
+      // end together. Start the preview at zero even when showwaves timestamps
+      // the first frame one interval into the stream.
       command.args([
-         "-f",
-         "lavfi",
-         "-i",
-         "color=c=black:s=300x100:r=5",
+         "-filter_complex_threads",
+         "2",
+         "-filter_complex",
+         &format!("[0:{audio}]showwaves=s=300x100:r=25:colors=black,setpts=PTS-STARTPTS[v]"),
          "-map",
-         "1:v:0",
-         "-shortest",
+         "[v]",
       ]);
    }
    if let Some(audio) = media.audio {
@@ -885,6 +887,49 @@ mod tests {
       assert!(prepare(&mp4, &ffmpeg, &ffprobe, false, &|| true).is_err());
       let (_, compressed) = prepare(&mp4, &ffmpeg, &ffprobe, true, &|| true).unwrap();
       assert!(compressed.len() as u64 <= u64::from(TARGET));
+   }
+
+   #[test]
+   #[ignore = "requires absolute SUNBIRD_TEST_FFMPEG and SUNBIRD_TEST_FFPROBE paths"]
+   fn keeps_audio_clip_video_within_one_frame_of_audio() {
+      let ffmpeg = PathBuf::from(std::env::var_os("SUNBIRD_TEST_FFMPEG").unwrap());
+      let ffprobe = PathBuf::from(std::env::var_os("SUNBIRD_TEST_FFPROBE").unwrap());
+      let workspace = Workspace::create().unwrap();
+      let audio = workspace.0.join("short.wav");
+      let exported = workspace.0.join("short.mp4");
+      for duration in [0.001_f64, 0.05, 0.199, 4.9] {
+         let mut generator = command(&ffmpeg).unwrap();
+         generator
+            .stdin(Stdio::null())
+            .args([
+               "-y",
+               "-f",
+               "lavfi",
+               "-i",
+               &format!("sine=duration={duration}"),
+               "-c:a",
+               "pcm_s16le",
+            ])
+            .arg(&audio);
+         run(
+            &mut generator,
+            PROBE_TIMEOUT,
+            false,
+            "FFmpeg fixture",
+            &|| true,
+         )
+         .unwrap();
+
+         let (_, bytes) = prepare(&audio, &ffmpeg, &ffprobe, false, &|| true).unwrap();
+         fs::write(&exported, bytes).unwrap();
+         let rendered = probe(&ffprobe, &mut File::open(&exported).unwrap(), &|| true).unwrap();
+         assert!(rendered.h264_420 && rendered.aac);
+         let actual = rendered.duration.unwrap();
+         assert!(
+            (actual - duration).abs() <= 0.04,
+            "Expected {duration} seconds, got {actual}"
+         );
+      }
    }
 
    #[test]

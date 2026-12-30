@@ -36,6 +36,7 @@ use super::{
          FileError as Error,
       },
    },
+   host,
    imports::owner,
    session::off_thread,
 };
@@ -291,16 +292,22 @@ impl<T: Send> file_picker::HostWithStore<T> for HasSelf<Guest> {
       if plugin.name != "clip-uploader" {
          return Err("Clip selection is restricted to ClipUploader".to_owned());
       }
-      let result = off_thread(&plugin, move || {
-         let active = || {
-            session
+      let account_is_current = host().ok_or("Runtime unavailable")?.watch_account();
+      let active = move || {
+         account_is_current()
+            && session
                .upgrade()
                .is_some_and(|session| !session.is_closing())
-         };
-         platform.pick_clip([video, audio, compress, zip], turkish, &active)
+      };
+      let picker_active = active.clone();
+      let result = off_thread(&plugin, move || {
+         platform.pick_clip([video, audio, compress, zip], turkish, &picker_active)
       })
-      .await
-      .ok_or(if turkish {
+      .await;
+      if !active() {
+         return Ok(None);
+      }
+      let result = result.ok_or(if turkish {
          "Seçici kapandı"
       } else {
          "Picker closed"
@@ -438,6 +445,25 @@ impl<T: Send> files::HostFolderWithStore<T> for HasSelf<Guest> {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn account_switch_cancels_old_clip_work_even_after_switching_back() {
+      let home = std::env::temp_dir().join(format!("sunbird-clip-account-{}", std::process::id()));
+      let host = super::super::start(&home).unwrap();
+      host.account_switched(1);
+      let first = host.watch_account();
+      assert!(first());
+
+      host.account_switched(2);
+      assert!(!first());
+      let second = host.watch_account();
+      assert!(second());
+
+      host.account_switched(1);
+      assert!(!first());
+      assert!(!second());
+      assert!(host.watch_account()());
+   }
 
    #[test]
    fn queued_dialogs_only_hold_the_slot_while_running() {
