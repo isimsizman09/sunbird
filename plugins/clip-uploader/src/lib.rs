@@ -879,7 +879,7 @@ struct ClipUploader;
    description: "Choose and confirm a file of up to 100 MiB as a Discord clip from the chat bar.",
    warning: "Requires local FFmpeg and FFprobe. ZIP clips contain the complete original file.",
    min_sunbird: "2026.12.30.2040",
-   version: "0.1.3",
+   version: "0.1.4",
    author: "isimsizman09",
 )]
 impl Plugin for ClipUploader {

@@ -337,6 +337,25 @@ pub mod buttons {
    static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
    static ACCOUNT: Mutex<Vec<Button>> = Mutex::new(Vec::new());
 
+   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+   pub(super) enum PressTarget {
+      Plain,
+      Picker(Picker),
+      GifPicker,
+   }
+
+   /// Resolves the current button when a listener from an earlier draw fires.
+   pub(super) fn press_target(id: u64) -> Option<PressTarget> {
+      for place in [Place::Composer, Place::Account] {
+         let buttons = list(place).lock().unwrap_or_else(PoisonError::into_inner);
+         if let Some(button) = buttons.iter().find(|button| button.id == id) {
+            let target = button.picker.map_or(PressTarget::Plain, PressTarget::Picker);
+            return (!button.disabled).then_some(target);
+         }
+      }
+      crate::gif_picker::plain_button_enabled(id).then_some(PressTarget::GifPicker)
+   }
+
    fn list(place: Place) -> &'static Mutex<Vec<Button>> {
       match place {
          Place::Composer => &BUTTONS,
@@ -1190,27 +1209,24 @@ pub mod buttons {
             // SAFETY: the listener's `Spot`, which lives as long as it does.
             let spot = unsafe { *spot };
             let id = spot.button;
-            let (picker, disabled) = BUTTONS
-               .lock()
-               .unwrap_or_else(PoisonError::into_inner)
-               .iter()
-               .find(|button| button.id == id)
-               .map_or((None, false), |button| (button.picker, button.disabled));
-            if disabled {
+            let Some(target) = press_target(id) else {
                return;
-            }
+            };
             #[cfg(all(windows, target_arch = "x86_64"))]
             // SAFETY: GPUI passes its live MouseDownEvent to this listener.
-            if picker.is_none() && id & OWNED != 0 && !unsafe { wasm_primary_press(event) } {
+            if !matches!(target, PressTarget::Picker(_))
+               && id & OWNED != 0
+               && !unsafe { wasm_primary_press(event) }
+            {
                return;
             }
             // GPUI draws the picker over the toast a press may raise, so it
             // closes through Discord's own Ctrl+G, as `gif_menu` does.
             #[cfg(any(x86_desktop, target_os = "macos"))]
-            if crate::gif_picker::holds(id) {
+            if target == PressTarget::GifPicker {
                crate::gpui_shortcuts::press_after_input(&[b"g"]);
             }
-            let side = if let Some(picker) = picker {
+            let side = if let PressTarget::Picker(picker) = target {
                if event.is_null() {
                   return;
                }
@@ -1436,7 +1452,64 @@ mod picker_tests {
          // SAFETY: the supplied event buffer holds the MouseButton byte.
          assert_eq!(unsafe { wasm_primary_press(event.as_ptr()) }, accepted);
       }
+      // SAFETY: a null event returns before pointer arithmetic or dereference.
       assert!(!unsafe { wasm_primary_press(std::ptr::null()) });
+   }
+
+   #[test]
+   fn stale_listeners_require_a_current_enabled_button() {
+      use super::buttons::{
+         self,
+         Button,
+         Place,
+         PressTarget,
+         press_target,
+      };
+
+      fn button(id: u64, disabled: bool, picker: Option<Picker>) -> Button {
+         Button {
+            picker,
+            id,
+            label: "Test button".into(),
+            disabled,
+            tint: None,
+            background: None,
+            icon: None,
+         }
+      }
+
+      for (id, place, picker, target) in [
+         (
+            u64::MAX,
+            Place::Composer,
+            Some(Picker::Upload),
+            PressTarget::Picker(Picker::Upload),
+         ),
+         (u64::MAX - 1, Place::Account, None, PressTarget::Plain),
+      ] {
+         buttons::set(place, button(id, false, picker));
+         assert_eq!(press_target(id), Some(target));
+         buttons::set(place, button(id, true, picker));
+         assert_eq!(press_target(id), None);
+         buttons::set(place, button(id, false, picker));
+         buttons::remove(&[id]);
+         assert_eq!(press_target(id), None);
+      }
+
+      let id = u64::MAX - 2;
+      crate::gif_picker::set_button(button(id, false, None), Vec::new());
+      assert_eq!(press_target(id), Some(PressTarget::GifPicker));
+      crate::gif_picker::set_button(button(id, true, None), Vec::new());
+      assert_eq!(press_target(id), None);
+      crate::gif_picker::set_button(button(id, false, None), vec![phoenix_runtime::MenuEntry {
+         label: "Test option".into(),
+         on:    false,
+         tag:   1,
+      }]);
+      assert_eq!(press_target(id), None);
+      crate::gif_picker::set_button(button(id, false, None), Vec::new());
+      crate::gif_picker::remove(id);
+      assert_eq!(press_target(id), None);
    }
 
    #[test]
